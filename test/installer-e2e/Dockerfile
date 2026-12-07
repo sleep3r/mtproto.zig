@@ -28,6 +28,16 @@ RUN set -eux; \
         python3 \
         systemd \
         systemd-sysv; \
+    if [ "$ID" = ubuntu ] && [ "$VERSION_ID" = 20.04 ]; then \
+        # Focal's iptables 1.8.4 defaults to the legacy backend, and hosted runners now \
+        # boot kernels (7.0) without legacy xtables, so every TCPMSS/NFQUEUE/SYN-limit \
+        # rule failed with "can't initialize iptables table". A real focal host brings \
+        # its own kernel; pin the nft backend (the default on every other image here) so \
+        # this fixture tests mtbuddy rather than the runner's kernel config. \
+        apt-get install -y --no-install-recommends iptables; \
+        update-alternatives --set iptables /usr/sbin/iptables-nft; \
+        update-alternatives --set ip6tables /usr/sbin/ip6tables-nft; \
+    fi; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
