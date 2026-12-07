@@ -30,6 +30,12 @@ const PROXY_DROPIN_DIR = "/etc/systemd/system/mtproto-proxy.service.d";
 /// the "443" fallback, and the `[[ "$mask_port" == "443" ]] && exit 0` guard below then
 /// skipped every probe — nginx could be dead for hours with the timer reporting active
 /// and this "Auto-restart" summary box claiming coverage.
+///
+/// The nginx presence check asks systemd for one unit's LoadState instead of running
+/// `systemctl list-unit-files`: that enumerates every installed unit file in PID 1 just to
+/// find one name, and doing it every minute showed up as periodic systemd CPU spikes
+/// (#437). "loaded" also skips a masked or half-removed nginx, which the old grep matched
+/// and then tried to restart.
 const HEALTH_SCRIPT =
     \\#!/usr/bin/env bash
     \\set -euo pipefail
@@ -62,7 +68,7 @@ const HEALTH_SCRIPT =
     \\
     \\command -v systemctl >/dev/null 2>&1 || exit 0
     \\command -v curl >/dev/null 2>&1 || { logger -t mtproto-mask-health "curl not found"; exit 1; }
-    \\systemctl list-unit-files --type=service --no-legend 2>/dev/null | grep -q '^nginx\.service\s' || exit 0
+    \\[[ "$(systemctl show nginx.service -p LoadState --value 2>/dev/null)" == "loaded" ]] || exit 0
     \\
     \\mask_enabled=$(read_censorship_value "mask" "true" | tr '[:upper:]' '[:lower:]')
     \\case "$mask_enabled" in true|1|yes|on) ;; *) exit 0 ;; esac
@@ -151,6 +157,9 @@ pub fn installWebHealth(allocator: std.mem.Allocator) !void {
 
 test "health recovery never restarts the data plane for an endpoint failure" {
     try std.testing.expect(std.mem.indexOf(u8, HEALTH_SCRIPT, "restart mtproto-proxy") == null);
+    // Runs every minute: never enumerate all unit files in PID 1 (#437).
+    try std.testing.expect(std.mem.indexOf(u8, HEALTH_SCRIPT, "list-unit-files") == null);
+    try std.testing.expect(std.mem.indexOf(u8, HEALTH_SCRIPT, "systemctl show nginx.service -p LoadState --value") != null);
     try std.testing.expect(std.mem.indexOf(u8, WEB_HEALTH_SCRIPT, "for attempt in 1 2 3") != null);
     try std.testing.expect(std.mem.indexOf(u8, WEB_HEALTH_SCRIPT, "restart mtproto-web-relay.service") != null);
     try std.testing.expect(std.mem.indexOf(u8, WEB_HEALTH_SCRIPT, "restart mtproto-proxy") == null);
