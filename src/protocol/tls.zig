@@ -141,7 +141,7 @@ pub fn validateTlsHandshake(
 /// Fields patched at runtime:
 /// - Server Random (offset 11..43): HMAC-SHA256 digest
 /// - Session ID (offset 44..76): echoed from ClientHello
-/// - X25519 key (offset 95..127): fresh random key
+/// - X25519 key (offset 95..127): fresh genuine public key
 /// - Cipher suite and fresh Application Data bytes
 ///
 /// The client (ConnectionSocket.cpp) validates the response by:
@@ -174,6 +174,24 @@ pub fn buildServerHelloWithTemplate(
     const response = try allocator.alloc(u8, template.len);
     errdefer allocator.free(response);
     return buildServerHelloWithTemplateInto(response, template, secret, client_digest, session_id, cipher);
+}
+
+/// Write a fresh, genuine X25519 public key: the base-point multiple of a random
+/// scalar (RFC 7748). Raw CSPRNG bytes are not a valid public key ~75% of the time
+/// (bit 255 set in half, a point on the quadratic twist in half of the rest), which
+/// no real TLS 1.3 server emits — a passive per-handshake FakeTLS distinguisher
+/// (GHSA-6x7m-3xqv-jc6p). The client never runs ECDH against it; only its shape
+/// matters. Builders run only after the ClientHello HMAC validated, so the one
+/// scalar multiplication per handshake is never spent on unauthenticated probes.
+fn fillX25519PublicKey(out: *[32]u8) void {
+    var scalar: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &scalar);
+    while (true) {
+        crypto.randomBytes(&scalar);
+        // A clamped scalar never yields the identity; retry is purely defensive.
+        out.* = std.crypto.dh.X25519.recoverPublicKey(scalar) catch continue;
+        return;
+    }
 }
 
 pub fn buildServerHelloWithTemplateInto(
@@ -209,10 +227,8 @@ pub fn buildServerHelloWithTemplateInto(
     if (session_id.len != 32) return error.BadSessionIdLength;
     @memcpy(response[tmpl_session_id_offset..][0..32], session_id);
 
-    // 3. Patch X25519 public key with fresh random bytes
-    var x25519_key: [32]u8 = undefined;
-    crypto.randomBytes(&x25519_key);
-    @memcpy(response[tmpl_x25519_key_offset..][0..32], &x25519_key);
+    // 3. Patch in a fresh, genuine X25519 public key (see fillX25519PublicKey)
+    fillX25519PublicKey(response[tmpl_x25519_key_offset..][0..32]);
 
     // 3b. Randomize the fake "encrypted certificate" AppData per connection.
     //     A real TLS 1.3 server's first AppData record is AEAD ciphertext keyed
@@ -252,8 +268,10 @@ pub fn buildServerHelloWithTemplateInto(
 // client offers 0x11ec we therefore emit a 0x11ec ServerHello key_share of the
 // correct size (1120 = ML-KEM-768 ciphertext 1088 || X25519 32).
 //
-// The share is high-entropy CSPRNG bytes, NOT a real ML-KEM encapsulation. That
-// is deliberate and sufficient: (a) Telegram FakeTLS clients validate only record
+// The ML-KEM ciphertext part is high-entropy CSPRNG bytes, NOT a real ML-KEM
+// encapsulation; the trailing X25519 part is a genuine public key, because a random
+// one is invalid ~75% of the time (see fillX25519PublicKey). That is deliberate and
+// sufficient: (a) Telegram FakeTLS clients validate only record
 // framing + the HMAC in server-random, never the key_share crypto; (b) passive
 // JA3S/ServerHello fingerprinting keys on the *group and size*, which match; and
 // (c) we are not a TLS terminator — an active prober that completes a real hybrid
@@ -395,7 +413,10 @@ pub fn buildServerHelloPqInto(
     std.mem.writeInt(u16, r[89..][0..2], @intCast(4 + pq_key_share_len), .big);
     std.mem.writeInt(u16, r[91..][0..2], pq_named_group, .big);
     std.mem.writeInt(u16, r[93..][0..2], @intCast(pq_key_share_len), .big);
-    crypto.randomBytes(r[pq_key_offset..][0..pq_key_share_len]);
+    // ML-KEM-768 ciphertext part: CSPRNG bytes (see the section comment). The trailing
+    // X25519 part must be a genuine public key, or it is a passive tell on its own.
+    crypto.randomBytes(r[pq_key_offset..][0 .. pq_key_share_len - 32]);
+    fillX25519PublicKey(r[pq_key_offset + pq_key_share_len - 32 ..][0..32]);
 
     // ── Record 2: Change Cipher Spec ──
     const ccs = pq_server_hello_record_len;
@@ -484,7 +505,7 @@ const tmpl_session_id_offset: usize = 44;
 /// Offset of the 2-byte cipher suite — immediately after the 32-byte session_id
 /// (44 + 32). Patched at runtime with a client-offered suite.
 const tmpl_cipher_offset: usize = tmpl_session_id_offset + 32;
-/// Offset of X25519 public key (32 bytes) — filled with random at runtime
+/// Offset of X25519 public key (32 bytes) — filled with a fresh public key at runtime
 const tmpl_x25519_key_offset: usize = 95;
 /// Offset of the fake AppData ("encrypted certificate") body — overwritten with
 /// fresh per-connection random bytes at runtime so it isn't byte-identical
@@ -602,7 +623,7 @@ fn buildNginxTemplate(seed: u64) [nginx_template_len]u8 {
     t[pos + 7] = 0x20; // key length = 32
     pos += 8;
 
-    // X25519 public key: 32 zero bytes (PLACEHOLDER — random at runtime)
+    // X25519 public key: 32 zero bytes (PLACEHOLDER — fresh public key at runtime)
     for (0..32) |i| {
         t[pos + i] = 0x00;
     }
@@ -1203,6 +1224,61 @@ test "buildServerHelloPq emits a 0x11ec key_share with correct framing + HMAC" {
     var expected: [32]u8 = undefined;
     h.final(&expected);
     try std.testing.expectEqualSlices(u8, &expected, resp[tmpl_random_offset..][0..32]);
+}
+
+/// Independent validity check for tests: an encoding a genuine X25519 key exchange can
+/// emit is canonical (< 2^255-19, so bit 255 is clear), nonzero, and lies on Curve25519
+/// (u^3 + 486662u^2 + u is a square mod p), not on its quadratic twist.
+fn isGenuineX25519PublicKey(u_bytes: [32]u8) bool {
+    const Fe = std.crypto.ecc.Curve25519.Fe;
+    Fe.rejectNonCanonical(u_bytes, false) catch return false;
+    const u = Fe.fromBytes(u_bytes);
+    if (u.isZero()) return false;
+    const rhs = u.sq().mul(u).add(u.sq().mul32(486662)).add(u);
+    return rhs.isSquare();
+}
+
+test "isGenuineX25519PublicKey rejects the shapes raw random bytes produce" {
+    const pk = try std.crypto.dh.X25519.recoverPublicKey([_]u8{7} ** 32);
+    try std.testing.expect(isGenuineX25519PublicKey(pk));
+    var high_bit = pk;
+    high_bit[31] |= 0x80;
+    try std.testing.expect(!isGenuineX25519PublicKey(high_bit));
+    try std.testing.expect(!isGenuineX25519PublicKey([_]u8{0} ** 32));
+    // The RFC 7748 base point is on the curve; some small u values are on the twist.
+    var base = [_]u8{0} ** 32;
+    base[0] = 9;
+    try std.testing.expect(isGenuineX25519PublicKey(base));
+    var twist_seen = false;
+    for (1..32) |v| {
+        var u = [_]u8{0} ** 32;
+        u[0] = @intCast(v);
+        if (!isGenuineX25519PublicKey(u)) twist_seen = true;
+    }
+    try std.testing.expect(twist_seen);
+}
+
+test "ServerHello x25519 key_share is a genuine public key on both paths (GHSA-6x7m-3xqv-jc6p)" {
+    const digest = [_]u8{0} ** constants.tls_digest_len;
+    const sid = [_]u8{0x33} ** 32;
+    const secret = [_]u8{0x42} ** 16;
+    var classic_buf: [nginx_template_len]u8 = undefined;
+    var pq_buf: [pq_server_hello_len]u8 = undefined;
+    var prev_key: [32]u8 = undefined;
+    // Raw random bytes pass the check with p ~ 1/4, so 64 rounds per builder leave a
+    // regression ~2^-128 to slip through.
+    for (0..64) |i| {
+        const r = try buildServerHelloWithTemplateInto(&classic_buf, &nginx_template, &secret, &digest, &sid, null);
+        const key = r[tmpl_x25519_key_offset..][0..32].*;
+        try std.testing.expect(isGenuineX25519PublicKey(key));
+        if (i > 0) try std.testing.expect(!std.mem.eql(u8, &key, &prev_key)); // fresh per handshake
+        prev_key = key;
+
+        const pq = try buildServerHelloPqInto(&pq_buf, &secret, &digest, &sid, null, default_fake_cert_size);
+        const share = pq[pq_key_offset..][0..pq_key_share_len];
+        try std.testing.expect(isGenuineX25519PublicKey(share[pq_key_share_len - 32 ..][0..32].*));
+        try std.testing.expect(!std.mem.allEqual(u8, share[0 .. pq_key_share_len - 32], 0));
+    }
 }
 
 test "buildServerHelloTemplateAlloc + firstAppDataRecordLen match a profile cert size" {
