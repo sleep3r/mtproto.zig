@@ -268,17 +268,17 @@ pub fn buildServerHelloWithTemplateInto(
 // client offers 0x11ec we therefore emit a 0x11ec ServerHello key_share of the
 // correct size (1120 = ML-KEM-768 ciphertext 1088 || X25519 32).
 //
-// The ML-KEM ciphertext part is high-entropy CSPRNG bytes, NOT a real ML-KEM
-// encapsulation; the trailing X25519 part is a genuine public key, because a random
-// one is invalid ~75% of the time (see fillX25519PublicKey). That is deliberate and
-// sufficient: (a) Telegram FakeTLS clients validate only record
-// framing + the HMAC in server-random, never the key_share crypto; (b) passive
-// JA3S/ServerHello fingerprinting keys on the *group and size*, which match; and
-// (c) we are not a TLS terminator — an active prober that completes a real hybrid
-// KEX still cannot finish the handshake with us, so a cryptographically valid
-// ciphertext buys nothing. (Real raw-ML-KEM ct||X25519 encapsulation against the
-// client's ek is a possible future enhancement; std's MlKem768X25519 is X-Wing,
-// a different combiner from the TLS 0x11ec wire format, so it can't be used as-is.)
+// The share is not a real encapsulation: Telegram FakeTLS clients validate only
+// record framing + the HMAC in server-random and never decapsulate, and we are not a
+// TLS terminator, so an active prober cannot finish the handshake either way. But
+// group and size are not all a passive observer can check: both parts must have the
+// *shape* a genuine server produces, or the share is a tell on its own. Raw CSPRNG
+// bytes have the wrong shape for both (GHSA-6x7m-3xqv-jc6p):
+// - the trailing X25519 part is invalid ~75% of the time (see fillX25519PublicKey);
+// - the ML-KEM ciphertext's 10-bit coefficients are not uniform in a real one, which
+//   a single handshake reveals ~96% of the time (see fillMlKem768Ciphertext).
+// The Telegram client shapes its own ClientHello the same way (tgnet TLSHello.cpp
+// builds the ek from coefficients mod q and a genuine X25519 point).
 
 pub const pq_named_group: u16 = 0x11ec;
 /// X25519MLKEM768 server share: ML-KEM-768 ciphertext (1088) || X25519 (32).
@@ -294,6 +294,55 @@ const pq_key_offset: usize = 95;
 /// Offset of the fake AppData body inside the PQ response.
 /// Fixed prefix before the PQ AppData body: ServerHello record + CCS + AppData header.
 const pq_appdata_offset: usize = pq_server_hello_record_len + 6 + 5;
+
+// ML-KEM-768 ciphertext layout (FIPS 203): k=3 polynomials of n=256 coefficients mod
+// q=3329 compressed to du=10 bits (c1, 960 bytes), then one polynomial compressed to
+// dv=4 bits (c2, 128 bytes), each ByteEncode'd little-endian.
+const mlkem_q: u32 = 3329;
+const mlkem_n: usize = 256;
+const mlkem768_k: usize = 3;
+const mlkem768_du: u5 = 10;
+const mlkem768_dv: u5 = 4;
+const mlkem768_ct_len: usize = (mlkem768_k * mlkem_n * mlkem768_du + mlkem_n * mlkem768_dv) / 8;
+comptime {
+    std.debug.assert(mlkem768_ct_len == pq_key_share_len - 32);
+}
+
+/// FIPS 203 Compress_q(x, d) = round((2^d / q) * x) mod 2^d, for x in [0, q).
+fn mlkemCompress(x: u32, d: u5) u32 {
+    return (((x << d) + mlkem_q / 2) / mlkem_q) & ((@as(u32, 1) << d) - 1);
+}
+
+/// Fill `out` with bytes distributed like a genuine ML-KEM-768 ciphertext: every
+/// coefficient is uniform mod q (what MLWE makes a real u and v look like), then
+/// compressed and packed exactly as FIPS 203 does. Raw CSPRNG bytes are not: since
+/// 1024 does not divide 3329, Compress_10 maps 4 inputs onto 257 known outputs and 3
+/// onto the other 767, so a real c1 lands ~30.9% of its 768 coefficients on those 257
+/// values against ~25.1% for random bytes. That is ~3.6 sigma apart, a ~96% passive
+/// classification from one ServerHello. Nothing ever decapsulates this, so only the
+/// distribution matters; one 32-byte CSPRNG draw seeds a ChaCha stream for the rest.
+fn fillMlKem768Ciphertext(out: *[mlkem768_ct_len]u8) void {
+    var seed: [std.Random.ChaCha.secret_seed_length]u8 = undefined;
+    crypto.randomBytes(&seed);
+    var chacha = std.Random.ChaCha.init(seed);
+    const rng = chacha.random();
+
+    var acc: u64 = 0;
+    var acc_bits: u6 = 0;
+    var pos: usize = 0;
+    for (0..mlkem768_k * mlkem_n + mlkem_n) |i| {
+        const d: u5 = if (i < mlkem768_k * mlkem_n) mlkem768_du else mlkem768_dv;
+        acc |= @as(u64, mlkemCompress(rng.uintLessThan(u32, mlkem_q), d)) << acc_bits;
+        acc_bits += d;
+        while (acc_bits >= 8) {
+            out[pos] = @truncate(acc);
+            acc >>= 8;
+            acc_bits -= 8;
+            pos += 1;
+        }
+    }
+    std.debug.assert(pos == mlkem768_ct_len and acc_bits == 0);
+}
 
 /// Return true when the ClientHello carries a key_share entry for X25519MLKEM768
 /// (named group 0x11ec). Mirrors the key_share walk in formatClientHelloFingerprint.
@@ -413,10 +462,10 @@ pub fn buildServerHelloPqInto(
     std.mem.writeInt(u16, r[89..][0..2], @intCast(4 + pq_key_share_len), .big);
     std.mem.writeInt(u16, r[91..][0..2], pq_named_group, .big);
     std.mem.writeInt(u16, r[93..][0..2], @intCast(pq_key_share_len), .big);
-    // ML-KEM-768 ciphertext part: CSPRNG bytes (see the section comment). The trailing
-    // X25519 part must be a genuine public key, or it is a passive tell on its own.
-    crypto.randomBytes(r[pq_key_offset..][0 .. pq_key_share_len - 32]);
-    fillX25519PublicKey(r[pq_key_offset + pq_key_share_len - 32 ..][0..32]);
+    // ML-KEM-768 ciphertext || X25519 public key, each shaped like a genuine one
+    // (see the section comment).
+    fillMlKem768Ciphertext(r[pq_key_offset..][0..mlkem768_ct_len]);
+    fillX25519PublicKey(r[pq_key_offset + mlkem768_ct_len ..][0..32]);
 
     // ── Record 2: Change Cipher Spec ──
     const ccs = pq_server_hello_record_len;
@@ -1279,6 +1328,72 @@ test "ServerHello x25519 key_share is a genuine public key on both paths (GHSA-6
         try std.testing.expect(isGenuineX25519PublicKey(share[pq_key_share_len - 32 ..][0..32].*));
         try std.testing.expect(!std.mem.allEqual(u8, share[0 .. pq_key_share_len - 32], 0));
     }
+}
+
+/// Test-only passive classifier: how many of a ciphertext's 768 c1 coefficients land on
+/// the 257 Compress_10 outputs that four (not three) inputs mod q map to.
+fn mlkemHeavyHits(ct: *const [mlkem768_ct_len]u8) u32 {
+    var bin_size = [_]u8{0} ** 1024;
+    for (0..mlkem_q) |x| bin_size[mlkemCompress(@intCast(x), mlkem768_du)] += 1;
+    var hits: u32 = 0;
+    var i: usize = 0;
+    while (i < mlkem768_k * mlkem_n * mlkem768_du / 8) : (i += 5) {
+        const w = std.mem.readInt(u40, ct[i..][0..5], .little);
+        inline for (0..4) |k| {
+            if (bin_size[@as(u10, @truncate(w >> (10 * k)))] == 4) hits += 1;
+        }
+    }
+    return hits;
+}
+
+// Over 16 ciphertexts (12288 c1 coefficients) a genuine ML-KEM-768 ciphertext puts
+// ~3795 on the heavy outputs (257*4/3329), raw random bytes ~3084 (257/1024). The
+// bounds sit ~6 sigma either side of the genuine mean.
+const mlkem_heavy_samples: usize = 16;
+const mlkem_heavy_min: u32 = 3480;
+const mlkem_heavy_max: u32 = 4110;
+
+test "mlkemHeavyHits separates real ML-KEM-768 ciphertexts from random bytes" {
+    const K = std.crypto.kem.ml_kem.MLKem768;
+    comptime std.debug.assert(K.ciphertext_length == mlkem768_ct_len);
+    const kp = try K.KeyPair.generateDeterministic([_]u8{0x5a} ** K.seed_length);
+    var prng = std.Random.DefaultPrng.init(0x11ec);
+    const r = prng.random();
+    var real: u32 = 0;
+    var random: u32 = 0;
+    for (0..mlkem_heavy_samples) |_| {
+        var es: [K.encaps_seed_length]u8 = undefined;
+        r.bytes(&es);
+        real += mlkemHeavyHits(&kp.public_key.encapsDeterministic(&es).ciphertext);
+        var rb: [mlkem768_ct_len]u8 = undefined;
+        r.bytes(&rb);
+        random += mlkemHeavyHits(&rb);
+    }
+    try std.testing.expect(real >= mlkem_heavy_min and real <= mlkem_heavy_max);
+    try std.testing.expect(random < mlkem_heavy_min);
+}
+
+test "PQ ServerHello ML-KEM ciphertext is shaped like a genuine one (GHSA-6x7m-3xqv-jc6p)" {
+    const digest = [_]u8{0} ** constants.tls_digest_len;
+    const sid = [_]u8{0x33} ** 32;
+    const secret = [_]u8{0x42} ** 16;
+    var pq_buf: [pq_server_hello_len]u8 = undefined;
+    var heavy: u32 = 0;
+    var c2_seen = [_]bool{false} ** 16;
+    var prev_ct: [mlkem768_ct_len]u8 = undefined;
+    for (0..mlkem_heavy_samples) |i| {
+        const pq = try buildServerHelloPqInto(&pq_buf, &secret, &digest, &sid, null, default_fake_cert_size);
+        const ct = pq[pq_key_offset..][0..mlkem768_ct_len];
+        heavy += mlkemHeavyHits(ct);
+        for (ct[mlkem768_k * mlkem_n * mlkem768_du / 8 ..]) |b| {
+            c2_seen[b & 0x0f] = true;
+            c2_seen[b >> 4] = true;
+        }
+        if (i > 0) try std.testing.expect(!std.mem.eql(u8, ct, &prev_ct)); // fresh per handshake
+        prev_ct = ct.*;
+    }
+    try std.testing.expect(heavy >= mlkem_heavy_min and heavy <= mlkem_heavy_max);
+    for (c2_seen) |seen| try std.testing.expect(seen);
 }
 
 test "buildServerHelloTemplateAlloc + firstAppDataRecordLen match a profile cert size" {
