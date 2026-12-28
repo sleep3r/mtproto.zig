@@ -77,6 +77,10 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(exe);
 
+    // LSP integration: compile check step for ZLS build-on-save
+    const exe_check = b.step("check", "Check if the app compiles");
+    exe_check.dependOn(&exe.step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     if (b.args) |args| {
