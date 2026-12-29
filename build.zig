@@ -78,8 +78,13 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
 
     // LSP integration: compile check step for ZLS build-on-save
-    const exe_check = b.step("check", "Check if the app compiles");
-    exe_check.dependOn(&exe.step);
+    const exe_check = b.addExecutable(.{
+        .name = "mtproto-proxy",
+        .root_module = exe_mod,
+    });
+    exe_check.pie = true;
+    const check = b.step("check", "Check if the app compiles");
+    check.dependOn(&exe_check.step);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
