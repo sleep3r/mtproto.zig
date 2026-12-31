@@ -206,13 +206,14 @@ pub fn build(b: *std.Build) void {
     const run_ctl_tests = b.addRunArtifact(ctl_tests);
 
     const test_step = b.step("test", "Run unit tests");
+    const obf_gen_mod = b.createModule(.{
+        .root_source_file = b.path("src/e2e_obf_handshake_gen.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const obf_gen = b.addExecutable(.{
         .name = "e2e-obf-handshake-gen",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/e2e_obf_handshake_gen.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
+        .root_module = obf_gen_mod,
     });
     test_step.dependOn(&obf_gen.step);
     test_step.dependOn(&run_unit_tests.step);
@@ -277,4 +278,46 @@ pub fn build(b: *std.Build) void {
     web_bridge_cmd.addFileArg(b.path("test/web-bridge/run.py"));
     const web_bridge_step = b.step("web-bridge", "Run WEB proxy bridge-page contract tests");
     web_bridge_step.dependOn(&web_bridge_cmd.step);
+
+    // ZLS build-on-save entry point. Every step here stays disconnected from installArtifact,
+    // addRunArtifact, and getEmittedBin so generated_bin remains null and Zig compiles with
+    // -fno-emit-bin (semantic analysis only, no codegen or linking) across all binaries and
+    // test blocks in the tree.
+    const check = b.step("check", "Check if all binaries and tests compile");
+
+    const exe_check = b.addExecutable(.{
+        .name = "mtproto-proxy",
+        .root_module = exe_mod,
+    });
+    exe_check.pie = true;
+    check.dependOn(&exe_check.step);
+
+    const ctl_check = b.addExecutable(.{
+        .name = "mtbuddy",
+        .root_module = ctl_mod,
+    });
+    ctl_check.pie = target.result.os.tag == .linux;
+    check.dependOn(&ctl_check.step);
+
+    const bench_check = b.addExecutable(.{
+        .name = "mtproto-bench",
+        .root_module = bench_mod,
+    });
+    check.dependOn(&bench_check.step);
+
+    const obf_gen_check = b.addExecutable(.{
+        .name = "e2e-obf-handshake-gen",
+        .root_module = obf_gen_mod,
+    });
+    check.dependOn(&obf_gen_check.step);
+
+    const unit_tests_check = b.addTest(.{
+        .root_module = test_mod,
+    });
+    check.dependOn(&unit_tests_check.step);
+
+    const ctl_tests_check = b.addTest(.{
+        .root_module = ctl_mod,
+    });
+    check.dependOn(&ctl_tests_check.step);
 }
